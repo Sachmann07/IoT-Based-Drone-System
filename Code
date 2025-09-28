@@ -1,0 +1,324 @@
+#include <BluetoothSerial.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+
+// ===== WiFi + ThingSpeak =====
+const char* ssid = "YOUR SSID";
+const char* password = "YOUR PASSWORD";
+const char* thingspeakApiKey = "YOUR KEY";
+const char* thingspeakServer = "YOUR SERVER";
+unsigned long lastUpdate = 0;
+
+// ===== Motor Pins =====
+#define M1 13
+#define M2 14
+#define M3 27
+#define M4 26
+
+// ===== Motor Constants =====
+const int MOTOR_MIN = 1000;    // 1ms pulse (stop)
+const int MOTOR_MAX = 2000;    // 2ms pulse (full throttle)
+const int MOTOR_IDLE = 1100;   // Slightly above minimum for arming
+const int THROTTLE_INCREMENT = 50;
+
+// ===== Ultrasonic Pins =====
+#define TRIG_PIN 4
+#define ECHO_PIN 5
+
+// ===== Camera Control Pins =====
+#define START_PIN 32
+#define STOP_PIN 33
+bool cameraOn = false;
+
+// ===== Servo objects =====
+Servo motor1, motor2, motor3, motor4;
+
+// ===== MPU6050 =====
+Adafruit_MPU6050 mpu;
+float pitch = 0, roll = 0;
+
+// ===== Bluetooth =====
+BluetoothSerial SerialBT;
+
+// ===== Flight Control Variables =====
+bool isArmed = false, altitudeHold = false;
+int throttle = MOTOR_MIN;
+float targetAltitude = 0;
+float altitudeIntegral = 0, previousAltitudeError = 0;
+
+// Motion control
+bool motionForward = false, motionBackward = false, motionLeft = false, motionRight = false;
+const int MOTION_ADJUST = 150;
+const int LIFT_ADJUST = 100;
+unsigned long lastMotionCommand = 0;
+const unsigned long MOTION_TIMEOUT = 500; // ms
+
+void stopMotors() {
+  motor1.writeMicroseconds(MOTOR_MIN);
+  motor2.writeMicroseconds(MOTOR_MIN);
+  motor3.writeMicroseconds(MOTOR_MIN);
+  motor4.writeMicroseconds(MOTOR_MIN);
+}
+
+float getAltitude() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  long duration = pulseIn(ECHO_PIN, HIGH, 20000);
+  float distance = duration * 0.034 / 2.0;
+  return distance / 100.0; // Convert to meters
+}
+
+float getAltitudeControl(float currentAltitude) {
+  const float Kp = 1.2, Ki = 0.2, Kd = 0.1;
+  float error = targetAltitude - currentAltitude;
+  altitudeIntegral += error;
+  float derivative = error - previousAltitudeError;
+  previousAltitudeError = error;
+  
+  return constrain(Kp * error + Ki * altitudeIntegral + Kd * derivative, -200, 200);
+}
+
+void updateMotors() {
+  if (millis() - lastMotionCommand > MOTION_TIMEOUT) {
+    motionForward = motionBackward = motionLeft = motionRight = false;
+  }
+
+  if (!isArmed) {
+    stopMotors();
+    return;
+  }
+
+  int m1 = throttle;
+  int m2 = throttle;
+  int m3 = throttle;
+  int m4 = throttle;
+
+  if (altitudeHold) {
+    float currentAltitude = getAltitude();
+    float altitudeAdjust = getAltitudeControl(currentAltitude);
+    m1 += altitudeAdjust;
+    m2 += altitudeAdjust;
+    m3 += altitudeAdjust;
+    m4 += altitudeAdjust;
+  }
+
+  // Movement with lift
+  if (motionForward) {
+    m1 += MOTION_ADJUST + LIFT_ADJUST; 
+    m2 += MOTION_ADJUST + LIFT_ADJUST;
+    m3 -= MOTION_ADJUST + LIFT_ADJUST; 
+    m4 -= MOTION_ADJUST + LIFT_ADJUST;
+  } 
+  else if (motionBackward) {
+    // Backward + throttle down
+    m1 -= MOTION_ADJUST - LIFT_ADJUST; 
+    m2 -= MOTION_ADJUST - LIFT_ADJUST;
+    m3 += MOTION_ADJUST - LIFT_ADJUST; 
+    m4 += MOTION_ADJUST - LIFT_ADJUST;
+  } 
+  else if (motionLeft) {
+    m1 += MOTION_ADJUST + LIFT_ADJUST; 
+    m3 += MOTION_ADJUST + LIFT_ADJUST;
+    m2 -= MOTION_ADJUST + LIFT_ADJUST; 
+    m4 -= MOTION_ADJUST + LIFT_ADJUST;
+  } 
+  else if (motionRight) {
+    m2 += MOTION_ADJUST + LIFT_ADJUST; 
+    m4 += MOTION_ADJUST + LIFT_ADJUST;
+    m1 -= MOTION_ADJUST + LIFT_ADJUST; 
+    m3 -= MOTION_ADJUST + LIFT_ADJUST;
+  }
+
+  m1 = constrain(m1, MOTOR_MIN, MOTOR_MAX);
+  m2 = constrain(m2, MOTOR_MIN, MOTOR_MAX);
+  m3 = constrain(m3, MOTOR_MIN, MOTOR_MAX);
+  m4 = constrain(m4, MOTOR_MIN, MOTOR_MAX);
+
+  motor1.writeMicroseconds(m1);
+  motor2.writeMicroseconds(m2);
+  motor3.writeMicroseconds(m3);
+  motor4.writeMicroseconds(m4);
+
+  Serial.printf("Motors: %4d %4d %4d %4d | Throttle: %4d | Alt: %.2fm\n", 
+               m1, m2, m3, m4, throttle, getAltitude());
+}
+
+void handleBluetoothCommand(char cmd) {
+  if (cmd == 'F' || cmd == 'B' || cmd == 'L' || cmd == 'R') {
+    lastMotionCommand = millis();
+  }
+
+  switch (cmd) {
+    case 'A': // Arm
+      isArmed = true;
+      throttle = MOTOR_IDLE;
+      Serial.println("Motors Armed");
+      break;
+      
+    case 'P': // Disarm
+      isArmed = false;
+      throttle = MOTOR_MIN;
+      Serial.println("Motors Disarmed");
+      break;
+      
+    case 'T': // Increase throttle
+      if (isArmed && !altitudeHold) {
+        throttle = constrain(throttle + THROTTLE_INCREMENT, MOTOR_IDLE, MOTOR_MAX);
+        Serial.print("Throttle Increased to: "); Serial.println(throttle);
+      }
+      break;
+      
+    case 'X': // Manual step landing (decrease throttle by 100)
+      if (isArmed && !altitudeHold) {
+        if (throttle > MOTOR_IDLE) {
+          throttle = constrain(throttle - 100, MOTOR_IDLE, MOTOR_MAX);
+          Serial.print("Throttle decreased to: "); Serial.println(throttle);
+          
+          if (throttle <= MOTOR_IDLE) {
+            isArmed = false;
+            throttle = MOTOR_MIN;
+            stopMotors();
+            Serial.println("Landing Complete - Disarmed");
+          }
+        } else {
+          Serial.println("Already at minimum throttle");
+        }
+      } else {
+        Serial.println("Cannot land - either not armed or in altitude hold");
+      }
+      break;
+      
+    case 'S': // Toggle altitude hold
+      if (!altitudeHold && isArmed) {
+        targetAltitude = getAltitude();
+        altitudeIntegral = 0;
+        previousAltitudeError = 0;
+        altitudeHold = true;
+        Serial.println("Altitude Hold Enabled");
+      } else {
+        altitudeHold = false;
+        Serial.println("Altitude Hold Disabled");
+      }
+      break;
+      
+    case 'F': // Forward
+      motionForward = true;
+      motionBackward = motionLeft = motionRight = false;
+      Serial.println("Moving Forward");
+      break;
+      
+    case 'B': // Backward (with descent)
+      motionBackward = true;
+      motionForward = motionLeft = motionRight = false;
+      Serial.println("Moving Backward");
+      break;
+      
+    case 'L': // Left
+      motionLeft = true;
+      motionForward = motionBackward = motionRight = false;
+      Serial.println("Moving Left");
+      break;
+      
+    case 'R': // Right
+      motionRight = true;
+      motionForward = motionBackward = motionLeft = false;
+      Serial.println("Moving Right");
+      break;
+      
+    case 'C': // Toggle camera
+      if (!cameraOn) {
+        digitalWrite(START_PIN, HIGH);
+        delay(500);
+        digitalWrite(START_PIN, LOW);
+        cameraOn = true;
+        Serial.println("Camera Started");
+      } else {
+        digitalWrite(STOP_PIN, HIGH);
+        delay(500);
+        digitalWrite(STOP_PIN, LOW);
+        cameraOn = false;
+        Serial.println("Camera Stopped");
+      }
+      break;
+      
+    default:
+      Serial.print("Unknown command: "); Serial.println(cmd);
+      break;
+  }
+}
+
+void parseBluetooth() {
+  if (SerialBT.available()) {
+    char cmd = SerialBT.read();
+    Serial.print("Received command: "); Serial.println(cmd);
+    handleBluetoothCommand(cmd);
+  }
+}
+
+void sendAltitudeToThingSpeak(float altitude) {
+  if (millis() - lastUpdate > 15000 && WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    String url = String(thingspeakServer) + "?api_key=" + thingspeakApiKey + "&field1=" + String(altitude);
+    http.begin(url);
+    int httpCode = http.GET();
+    Serial.printf("ThingSpeak update: %d\n", httpCode);
+    http.end();
+    lastUpdate = millis();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  SerialBT.begin("ESP32_Drone");
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(START_PIN, OUTPUT);
+  pinMode(STOP_PIN, OUTPUT);
+  digitalWrite(START_PIN, LOW);
+  digitalWrite(STOP_PIN, LOW);
+
+  motor1.attach(M1, MOTOR_MIN, MOTOR_MAX);
+  motor2.attach(M2, MOTOR_MIN, MOTOR_MAX);
+  motor3.attach(M3, MOTOR_MIN, MOTOR_MAX);
+  motor4.attach(M4, MOTOR_MIN, MOTOR_MAX);
+  stopMotors();
+
+  Wire.begin(21, 22);
+  if (!mpu.begin()) {
+    Serial.println("MPU6050 not found!");
+    while (1);
+  }
+  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+  Serial.println("Ready for Bluetooth commands");
+}
+
+void loop() {
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+
+  pitch = atan2(a.acceleration.y, a.acceleration.z) * 180 / PI;
+  roll = atan2(-a.acceleration.x, sqrt(a.acceleration.y * a.acceleration.y + 
+          a.acceleration.z * a.acceleration.z)) * 180 / PI;
+
+  parseBluetooth();
+  updateMotors();
+  sendAltitudeToThingSpeak(getAltitude());
+  delay(20);
+}
